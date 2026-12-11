@@ -5,6 +5,8 @@ import org.ttplayer.util.Messages;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 
@@ -40,6 +42,19 @@ public final class VisualFullscreenWindow extends JDialog {
                 controls.setBounds(0, getHeight() - height, getWidth(), height);
             }
         };
+        layers.setLayout(null);
+        layers.addComponentListener(new ComponentAdapter() {
+            @Override
+            public void componentResized(ComponentEvent event) {
+                // A borderless dialog can receive its final screen size after the
+                // first layout pass, especially when macOS hides the menu bar.
+                // Reapply the child bounds so the backing image covers the whole
+                // screen instead of retaining the initial partial size.
+                layers.doLayout();
+                visualizer.revalidate();
+                visualizer.repaint();
+            }
+        });
         layers.add(visualizer, JLayeredPane.DEFAULT_LAYER);
         layers.add(controls, JLayeredPane.PALETTE_LAYER);
         setContentPane(layers);
@@ -57,6 +72,7 @@ public final class VisualFullscreenWindow extends JDialog {
         bind("RIGHT", visualizer::cycleMode);
         bind("LEFT", () -> visualizer.cycleMode(-1));
         setBounds(source.getGraphicsConfiguration().getBounds());
+        layers.doLayout();
         hideControls.setRepeats(false);
         showControls();
     }
@@ -71,7 +87,7 @@ public final class VisualFullscreenWindow extends JDialog {
         hideControls.restart();
     }
 
-    public void updateData(byte[] data) { visualizer.updateData(data); }
+    public void updateDataFrom(TtVisualizer source) { visualizer.updateDataFrom(source); }
     public void clearDisplay() { visualizer.clearDisplay(); }
 
     @Override public void setVisible(boolean visible) {

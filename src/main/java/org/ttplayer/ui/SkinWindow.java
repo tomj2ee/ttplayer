@@ -294,7 +294,11 @@ public class SkinWindow extends JFrame {
 
         BgPanel(Color background) {
             fill = background;
-            setOpaque(background.getAlpha() == 255 && corners == null);
+            // This panel paints the complete skin on every pass. Marking it
+            // opaque keeps Swing from treating transparent child labels (the
+            // song-info carousel in particular) as a hole and exposing the
+            // window below during a partial repaint.
+            setOpaque(true);
             setLayout(null);
         }
 

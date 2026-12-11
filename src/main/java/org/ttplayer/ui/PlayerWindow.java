@@ -575,7 +575,8 @@ public class PlayerWindow extends SkinWindow {
             visualizer.updateData(data);
         }
         if (miniVisible) {
-            miniWindow.updateVisualizer(data);
+            if (visualizer != null && mainVisible) miniWindow.updateVisualizerFrom(visualizer);
+            else miniWindow.updateVisualizer(data);
         }
     }
 

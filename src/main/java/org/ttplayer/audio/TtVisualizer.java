@@ -25,6 +25,7 @@ import java.util.Arrays;
 
 /** Java port of the C visualizer. */
 public class TtVisualizer extends JComponent {
+    private static final long MAX_RENDER_PIXELS = 2_073_600L;
     private enum Effect { BARS, ORIGINAL_SCOPE, ORIGINAL_GOOM, GOOM, MOTION }
 
     public enum Mode {
@@ -229,12 +230,22 @@ public class TtVisualizer extends JComponent {
     }
 
     public void updateData(byte[] pcmData) {
-        if (fullscreenWindow != null && fullscreenWindow.isDisplayable()) fullscreenWindow.updateData(pcmData);
+        // The audio ring can be empty briefly while a track starts, seeks, or
+        // resumes. Treat that as a missing refresh and keep the last analyzed
+        // frame instead of feeding zeros into the FFT, which appears as a flash.
+        if (pcmData == null || pcmData.length < 4) return;
         long now = System.nanoTime();
         float elapsed = lastDataNanos == 0 ? 1f / 60f
                 : clamp((now - lastDataNanos) / 1_000_000_000f, 0.001f, 0.1f);
         lastDataNanos = now;
         spectrum.analyze(pcmData, pcmData == null ? 0 : pcmData.length, elapsed);
+        repaint();
+        if (fullscreenWindow != null && fullscreenWindow.isDisplayable()) fullscreenWindow.updateDataFrom(this);
+    }
+
+    public void updateDataFrom(TtVisualizer source) {
+        if (source == null || source == this) return;
+        spectrum.copyFrom(source.spectrum);
         repaint();
     }
 
@@ -282,7 +293,20 @@ public class TtVisualizer extends JComponent {
         int width = getWidth();
         int height = getHeight();
         if (width <= 0 || height <= 0) return;
-        ensureImage(width, height);
+        int renderWidth = width;
+        int renderHeight = height;
+        long pixelCount = (long) width * height;
+        // Keep the animation work bounded on 4K/fullscreen displays. Rendering
+        // every spectrum effect at native 4K can block Swing's event queue for
+        // longer than one audio refresh interval, which makes the visualizer
+        // appear to trail the sound. The final image is still scaled to the
+        // exact component size.
+        if (pixelCount > MAX_RENDER_PIXELS) {
+            double scale = Math.sqrt((double) MAX_RENDER_PIXELS / pixelCount);
+            renderWidth = Math.max(1, (int) Math.round(width * scale));
+            renderHeight = Math.max(1, (int) Math.round(height * scale));
+        }
+        ensureImage(renderWidth, renderHeight);
         long now = System.nanoTime();
         if (renderedMode != mode || nextRenderNanos == 0 || now >= nextRenderNanos) {
             elapsedSeconds = lastRenderNanos == 0 ? 1f / style.fps
@@ -294,9 +318,16 @@ public class TtVisualizer extends JComponent {
             nextRenderNanos = nextRenderNanos == 0 || now < nextRenderNanos
                     ? now + interval : now + interval - (now - nextRenderNanos) % interval;
         }
-        graphics.setColor(backgroundColor);
+        // Clear through Swing as well as the explicit fill. Some parent
+        // containers use a translucent layered surface, and relying only on
+        // the ARGB back buffer can briefly expose content underneath it.
+        super.paintComponent(graphics);
+        Color opaqueBackground = backgroundColor == null
+                ? Color.BLACK
+                : new Color(backgroundColor.getRed(), backgroundColor.getGreen(), backgroundColor.getBlue());
+        graphics.setColor(opaqueBackground);
         graphics.fillRect(0, 0, width, height);
-        graphics.drawImage(image, 0, 0, null);
+        graphics.drawImage(image, 0, 0, width, height, null);
         if (style.showLabel && width >= 80 && height >= 24) drawLabel(graphics, width, height);
     }
 
@@ -434,12 +465,15 @@ public class TtVisualizer extends JComponent {
                 }
             }
         }
-        int columns = fine ? classic.count : canvasWidth;
+        // 经典频谱内部最多保留 256 个频带。全屏宽度通常远大于这个值，
+        // 必须把频带映射到整个画布，否则频谱只会出现在左侧一小段。
+        int columns = canvasWidth;
         for (int index = 0; index < columns; index++) {
             if (fine && style.wide && index % 4 == 3) continue;
             TtClassicSpectrum.Column column;
             if (fine) {
-                column = classic.columns[index];
+                int source = Math.min(classic.count - 1, index * classic.count / Math.max(1, canvasWidth));
+                column = classic.columns[source];
             } else {
                 int frequencyColumn = mirror
                         ? (index < frequencyWidth ? frequencyWidth - 1 - index : index - canvasWidth / 2)

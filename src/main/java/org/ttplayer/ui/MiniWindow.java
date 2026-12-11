@@ -288,6 +288,9 @@ public class MiniWindow extends SkinWindow {
     }
     public void closeVisualizerFullscreen() { if (visualizer != null) visualizer.closeFullscreen(); }
     public void updateVisualizer(byte[] pcmData) { if (visualizer != null && isVisible()) visualizer.updateData(pcmData); }
+    public void updateVisualizerFrom(TtVisualizer source) {
+        if (visualizer != null && isVisible()) visualizer.updateDataFrom(source);
+    }
     public void clearVisualizer() { if (visualizer != null) visualizer.clearDisplay(); }
     private void exitMiniMode() { if (onExitMiniMode != null) onExitMiniMode.run(); else setVisible(false); }
 

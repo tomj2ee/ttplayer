@@ -14,6 +14,7 @@ public final class TtSpectrum {
     private final short[][] pcm = new short[2][FFT_SIZE];
     private final short[][] voice = new short[2][CLASSIC_SIZE];
     private final short[] classicBins = new short[CLASSIC_BINS];
+    private final float[] classicSmooth = new float[CLASSIC_BINS];
     private final float[] bars = new float[BAR_COUNT];
     private final float[] smoothed = new float[BAR_COUNT];
     private final float[] waveform = new float[WAVEFORM_SIZE];
@@ -52,10 +53,25 @@ public final class TtSpectrum {
         Arrays.fill(voice[0], (short) 0);
         Arrays.fill(voice[1], (short) 0);
         Arrays.fill(classicBins, (short) 0);
+        Arrays.fill(classicSmooth, 0f);
         Arrays.fill(bars, 0f);
         Arrays.fill(smoothed, 0f);
         Arrays.fill(waveform, 0f);
         Arrays.fill(power, 0f);
+    }
+
+    void copyFrom(TtSpectrum source) {
+        if (source == null || source == this) return;
+        for (int channel = 0; channel < pcm.length; channel++) {
+            System.arraycopy(source.pcm[channel], 0, pcm[channel], 0, pcm[channel].length);
+            System.arraycopy(source.voice[channel], 0, voice[channel], 0, voice[channel].length);
+        }
+        System.arraycopy(source.classicBins, 0, classicBins, 0, classicBins.length);
+        System.arraycopy(source.classicSmooth, 0, classicSmooth, 0, classicSmooth.length);
+        System.arraycopy(source.bars, 0, bars, 0, bars.length);
+        System.arraycopy(source.smoothed, 0, smoothed, 0, smoothed.length);
+        System.arraycopy(source.waveform, 0, waveform, 0, waveform.length);
+        System.arraycopy(source.power, 0, power, 0, power.length);
     }
 
     float[] bars() { return bars; }
@@ -147,7 +163,15 @@ public final class TtSpectrum {
             float real = classicReal[bin];
             float imaginary = classicImaginary[bin];
             int magnitude = (int) Math.sqrt((double) (real * real + imaginary * imaginary));
-            classicBins[bin] = (short) (magnitude >>> 8);
+            float target = magnitude >>> 8;
+            float current = classicSmooth[bin];
+            // The classic renderer has its own peak decay, so only smooth the
+            // incoming FFT level here. This removes one-frame jumps caused by
+            // FFT window boundaries while keeping attacks responsive.
+            float amount = target > current ? 0.45f : 0.18f;
+            current += (target - current) * amount;
+            classicSmooth[bin] = current;
+            classicBins[bin] = (short) Math.max(0, Math.min(Short.MAX_VALUE, Math.round(current)));
         }
     }
 
