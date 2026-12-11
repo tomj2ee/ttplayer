@@ -224,6 +224,7 @@ public class TtSkin {
                 btn.tag = subEl.getTagName();
                 btn.parsePosition(subEl.getAttribute("position"));
                 btn.image = subEl.getAttribute("image");
+                if (btn.image.isEmpty()) btn.image = subEl.getAttribute("icon");
                 btn.barImage = subEl.getAttribute("bar_image");
                 btn.thumbImage = subEl.getAttribute("thumb_image");
                 btn.fillImage = subEl.getAttribute("fill_image");

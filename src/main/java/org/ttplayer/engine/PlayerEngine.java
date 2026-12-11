@@ -44,9 +44,12 @@ public class PlayerEngine {
     private volatile long positionUs;
     private volatile long durationUs;
     private volatile AudioSourceInfo sourceInfo = AudioSourceInfo.EMPTY;
+    private volatile boolean videoPlayback;
+    private final VideoFrameBuffer videoFrames = new VideoFrameBuffer();
+    private final VideoClock videoClock = new VideoClock();
 
     // 频谱分析用单声道环形缓冲（立体声左右平均，对应 C 的 pcm_push）
-    // 容量 16384 单声道帧（≈372ms），需容纳音频输出缓冲 + 分析窗，以便做播放位置对齐。
+    // 容量 65536 单声道帧（≈1.49s），需容纳音频输出缓冲 + 分析窗，以便做播放位置对齐。
     private static final int VIZ_RING_SIZE = 65536;
     private static final int VIZ_WINDOW_FRAMES = 2048;
     private final short[] vizLeft = new short[VIZ_RING_SIZE];
@@ -289,17 +292,25 @@ public class PlayerEngine {
             grabber.setSampleFormat(AV_SAMPLE_FMT_S16);
             grabber.setSampleRate(44100);
             grabber.setAudioChannels(2);
+            grabber.setVideoOption("thread_type", "slice");
             grabber.start();
             if (playbackRevision != revision || stopped) return;
-            AudioSourceInfo openedSource = AudioSourceInfo.read(grabber, currentFile);
-            if (playbackRevision != revision || stopped) return;
-            sourceInfo = openedSource;
+            sourceInfo = AudioSourceInfo.read(grabber, currentFile);
             TrackReplayGain trackGain = TrackReplayGain.read(grabber);
             long fadeFrame = 0;
             int openedBufferMs = PlaybackSettings.get().bufferMs;
 
             long lenUs = grabber.getLengthInTime();
             durationUs = lenUs > 0 ? lenUs : 0;
+
+            if (grabber.hasVideo() && (grabber.getFormatContext().streams(grabber.getVideoStream()).disposition()
+                    & org.bytedeco.ffmpeg.global.avformat.AV_DISPOSITION_ATTACHED_PIC) == 0) {
+                videoPlayback = true;
+                videoFrames.configure(grabber.getImageWidth(), grabber.getImageHeight(),
+                        grabber.getAspectRatio(), grabber.getDisplayRotation());
+                completed = decodeVideo(grabber, revision, trackGain);
+                return;
+            }
 
             AudioFormat fmt = new AudioFormat(44100, 16, 2, true, false);
             dl = (SourceDataLine) AudioSystem.getLine(new DataLine.Info(SourceDataLine.class, fmt));
@@ -356,7 +367,11 @@ public class PlayerEngine {
                     while (paused && !stopped && playbackRevision == revision) {
                         if (dl.isRunning()) dl.flush();
                         try { stateLock.wait(); } catch (InterruptedException e) { break; }
-                        // 恢复播放：缓冲已被 flush，重设基准与环缓冲，避免旧数据残留
+                        // 恢复播放：缓冲已被 flush，丢弃暂停前的 PCM，避免旧数据残留。
+                        synchronized (vizLock) {
+                            vizHead = 0;
+                            vizCount = 0;
+                        }
                         resetVisualAlign(dl);
                         dl.start();
                         applyVolume();
@@ -441,17 +456,130 @@ public class PlayerEngine {
         }
     }
 
+    private boolean decodeVideo(FFmpegFrameGrabber grabber, long revision, TrackReplayGain trackGain) throws Exception {
+        SourceDataLine output = null;
+        try {
+            if (grabber.hasAudio()) {
+                AudioFormat format = new AudioFormat(44100, 16, 2, true, false);
+                output = (SourceDataLine) AudioSystem.getLine(new DataLine.Info(SourceDataLine.class, format));
+                output.open(format, 44100 / 5 * 4);
+                if (stopped || playbackRevision != revision) return false;
+                line = output;
+                applyVolume();
+                if (!paused) output.start();
+            }
+            videoClock.reset(0, paused);
+            final Song startSong = currentSong;
+            SwingUtilities.invokeLater(() -> {
+                if (playbackRevision == revision && listener != null && startSong != null) {
+                    listener.onPlaybackStarted(startSong);
+                }
+            });
+            boolean preview = false;
+            long minimumTimestamp = 0;
+            long fadeFrame = 0;
+            while (playing && !stopped && playbackRevision == revision) {
+                if (seekRequested) {
+                    long target;
+                    synchronized (stateLock) {
+                        target = Math.max(0, durationUs > 0 ? Math.min(seekTargetUs, durationUs - 1000) : seekTargetUs);
+                        seekRequested = false;
+                    }
+                    grabber.setTimestamp(target);
+                    if (output != null) output.flush();
+                    positionUs = target;
+                    minimumTimestamp = target;
+                    videoClock.reset(target, paused);
+                    preview = paused;
+                    fadeFrame = 0;
+                }
+                synchronized (stateLock) {
+                    while (paused && !preview && !seekRequested && !stopped && playbackRevision == revision) {
+                        stateLock.wait();
+                    }
+                }
+                if (seekRequested) continue;
+                if (stopped || playbackRevision != revision) return false;
+                Frame frame = grabber.grab();
+                if (frame == null) {
+                    if (durationUs > 0 && !awaitVideoTimestamp(durationUs, revision)) continue;
+                    if (seekRequested || stopped || playbackRevision != revision) continue;
+                    if (output != null) output.drain();
+                    positionUs = durationUs;
+                    return !stopped && playbackRevision == revision;
+                }
+                long timestamp = Math.max(0, frame.timestamp);
+                if (timestamp < minimumTimestamp || preview && frame.image == null) continue;
+                if (!preview && !awaitVideoTimestamp(timestamp, revision)) continue;
+                if (stopped || playbackRevision != revision || seekRequested) continue;
+                if (frame.image != null) {
+                    videoFrames.update(frame);
+                    if (preview) {
+                        videoClock.reset(timestamp, true);
+                        preview = false;
+                    }
+                    consecutiveErrors = 0;
+                }
+                if (!paused && output != null && frame.samples != null && frame.samples.length > 0
+                        && frame.samples[0] instanceof ShortBuffer) {
+                    ShortBuffer samples = ((ShortBuffer) frame.samples[0]).duplicate();
+                    int count = samples.remaining();
+                    byte[] pcm = new byte[count * 2];
+                    for (int sampleIndex = 0; sampleIndex < count; sampleIndex++) {
+                        short sample = samples.get();
+                        pcm[sampleIndex * 2] = (byte) sample;
+                        pcm[sampleIndex * 2 + 1] = (byte) (sample >> 8);
+                    }
+                    equalizer.process(pcm);
+                    PlaybackSettings.get().process(pcm, fadeFrame, 2, 44100,
+                            trackGain.decibels, trackGain.peak, trackGain.isTagged());
+                    fadeFrame += count / 2;
+                    output.write(pcm, 0, pcm.length);
+                }
+                positionUs = timestamp;
+            }
+            return false;
+        } finally {
+            if (output != null) {
+                try { output.stop(); output.close(); } catch (Exception ignored) {}
+                if (line == output) line = null;
+            }
+        }
+    }
+
+    private boolean awaitVideoTimestamp(long timestamp, long revision) throws InterruptedException {
+        synchronized (stateLock) {
+            while (!stopped && playbackRevision == revision && !seekRequested) {
+                if (paused) {
+                    stateLock.wait();
+                    continue;
+                }
+                long remaining = timestamp - videoClock.positionUs();
+                if (remaining <= 0) return true;
+                stateLock.wait(Math.max(1, Math.min(20, remaining / 1000)));
+            }
+        }
+        return false;
+    }
+
     // ==================== 通用方法 ====================
 
     private void pausePlayback() {
         paused = true;
-        if (line != null && line.isRunning()) line.flush();
+        if (videoPlayback) {
+            videoClock.pause();
+            if (line != null && line.isRunning()) line.stop();
+        } else if (line != null && line.isRunning()) line.flush();
         SwingUtilities.invokeLater(() -> {
             if (listener != null) listener.onPlaybackPaused();
         });
     }
 
     private void resumePlayback() {
+        if (videoPlayback) {
+            videoClock.resume();
+            if (line != null && line.isOpen()) line.start();
+        }
         paused = false;
         synchronized (stateLock) { stateLock.notifyAll(); }
         applyVolume();
@@ -487,6 +615,9 @@ public class PlayerEngine {
             try { line.stop(); line.close(); } catch (Exception ignored) {}
         }
         line = null;
+        videoPlayback = false;
+        videoClock.pause();
+        videoFrames.clear();
         positionUs = 0;
         synchronized (vizLock) {
             vizHead = 0;
@@ -537,6 +668,8 @@ public class PlayerEngine {
 
     public boolean isPaused() { return paused; }
     public boolean isPlaying() { return playing; }
+    public boolean isVideoPlayback() { return videoPlayback; }
+    public VideoFrameBuffer getVideoFrames() { return videoFrames; }
 
     /** 频谱重置世代号：换曲/停止时自增。界面侧比对它即可捕获瞬时清屏时机。 */
     public int getVizResetGen() { return vizResetGen; }
@@ -545,13 +678,17 @@ public class PlayerEngine {
     public AudioSourceInfo getSourceInfo() { return sourceInfo; }
     public int getVolumePercent() { return volumePercent; }
     public int getDuration() { return (int) (durationUs / 1000000); }
-    public long getPositionMs() { return positionUs / 1000; }
-    public int getPosition() { return (int) (positionUs / 1000000); }
+    public long getPositionMs() {
+        if (!videoPlayback) return positionUs / 1000;
+        long position = playing && !seekRequested ? videoClock.positionUs() : positionUs;
+        return Math.max(0, durationUs > 0 ? Math.min(position, durationUs) : position) / 1000;
+    }
+    public int getPosition() { return (int) (getPositionMs() / 1000); }
 
     public Equalizer getEqualizer() { return equalizer; }
 
     /**
-     * 返回最近最多 1024 个单声道（左右平均）s16le 样本，供频谱分析使用。
+     * 返回最近最多 2048 个单声道（左右平均）s16le 样本，供频谱分析使用。
      * 对应 C 的 tt_audio_get_pcm_samples(audio, pcm, VIZ_FFT_N)。
      */
     /**
@@ -577,6 +714,7 @@ public class PlayerEngine {
             int frames = Math.min(VIZ_WINDOW_FRAMES, vizCount);
             if (frames <= 0) return null;
             long lag = 0;
+            long lookahead = 0;
             if (playedFrames >= 0) {
                 lag = (vizPushed - vizSyncPushed) - (playedFrames - vizSyncPlayed);
                 if (lag < 0) lag = 0;
@@ -584,9 +722,15 @@ public class PlayerEngine {
                 long ringMax = (long) VIZ_RING_SIZE - frames - 1;
                 if (maxLag > ringMax) maxLag = ringMax;
                 if (lag > maxLag) lag = maxLag;
+
+                // FFT 的结果对应分析窗的中点。此前窗口一直截止在当前播放帧，
+                // 所以视觉峰值会比声音晚约半个 2048 帧窗口（约 23 ms）。
+                // 用已写入输出线但尚未播放的帧做有限前瞻，让窗口尽量以当前
+                // 可听位置为中心；输出线缓冲不足时自动退化为可用的前置窗口。
+                lookahead = Math.min((long) frames / 2, lag);
             }
             if (vizOut == null || vizOut.length != frames * 4) vizOut = new byte[frames * 4];
-            int index = (int) (vizHead - frames - lag) % VIZ_RING_SIZE;
+            int index = (int) (vizHead - frames - lag + lookahead) % VIZ_RING_SIZE;
             if (index < 0) index += VIZ_RING_SIZE;
             int output = 0;
             for (int frame = 0; frame < frames; frame++) {

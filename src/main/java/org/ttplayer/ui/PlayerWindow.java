@@ -373,6 +373,8 @@ public class PlayerWindow extends SkinWindow {
     private void createIcon(TtSkin.Ctl ctl) {
         iconLabel = new JLabel();
         iconLabel.setBounds(ctl.left, ctl.top, ctl.right - ctl.left, ctl.bottom - ctl.top);
+        iconLabel.setHorizontalAlignment(SwingConstants.LEFT);
+        iconLabel.setVerticalAlignment(SwingConstants.TOP);
 
         if (ctl.image != null && !ctl.image.isEmpty()) {
 
@@ -577,10 +579,10 @@ public class PlayerWindow extends SkinWindow {
         }
     }
 
-    public void setSongInfo(String title){
+    public void setSongInfo(Song song){
         if (playerEngine != null && playerEngine.getCurrentSong() != null) refreshSongInformation();
         else if (infoLabel != null) infoLabel.setInformation(Collections.singletonList(
-                title == null || title.isEmpty() ? Messages.get("app.name") : title));
+                song == null ? Messages.get("app.name") : song.toString()));
         updateMiniModeDisplay();
     }
 
